@@ -8,8 +8,8 @@ from typing import Literal
 
 import httpx
 from dotenv import load_dotenv
-from fastapi import FastAPI
-from fastapi.middleware.cors import CORSMiddleware
+from fastapi import FastAPI, Request
+from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field
 
 APP_DIR = Path(__file__).resolve().parent
@@ -22,17 +22,6 @@ BACKUP_MODEL = os.getenv("GEMINI_BACKUP_MODEL", "gemini-3.8-flash")
 
 app = FastAPI(title="Napoleone AI")
 log = logging.getLogger("uvicorn.error")
-
-# Lets the web page call this server from your own computer.
-# "null" covers opening index.html by double-click. Before deploying,
-# replace both settings with your real website address.
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["null"],
-    allow_origin_regex=r"http://(localhost|127\.0\.0\.1)(:\d+)?",
-    allow_methods=["GET", "POST"],
-    allow_headers=["Content-Type"],
-)
 
 # Checked in order: allergies first, then the most specific topics.
 INTENTS = [
@@ -153,22 +142,36 @@ def answer(message: str) -> str:
     return FALLBACK
 
 
+# Simple limit to protect your AI quota. It is per server instance, so not strict.
+LIMIT_PER_MINUTE = 10
+recent: dict[str, list[float]] = {}
+
+
+def too_many(ip: str) -> bool:
+    now = time.monotonic()
+    hits = [t for t in recent.get(ip, []) if now - t < 60]
+    hits.append(now)
+    recent[ip] = hits
+    return len(hits) > LIMIT_PER_MINUTE
+
+
 @app.get("/")
 def home():
-    return {"status": "online", "assistant": "Napoleone AI"}
+    return RedirectResponse("/index.html")
 
 
 @app.post("/chat")
-def chat(request: ChatRequest):
+def chat(request: ChatRequest, http: Request):
     # Allergy questions always get the fixed safety answer, never an AI one.
     allergy_pattern, allergy_reply = INTENTS[0]
     if re.search(allergy_pattern, normalize(request.message)):
         return {"reply": allergy_reply, "source": "rules"}
-    if API_KEY:
+    ip = http.headers.get("x-forwarded-for", "local").split(",")[0]
+    if API_KEY and not too_many(ip):
         try:
             return {"reply": ai_answer(request), "source": "ai"}
         except (httpx.HTTPError, KeyError, IndexError, ValueError, AttributeError) as error:
             log.warning("AI request failed: %s", error)
-    else:
-        log.warning("GEMINI_API_KEY is missing in backend/.env")
+    elif not API_KEY:
+        log.warning("GEMINI_API_KEY is missing")
     return {"reply": answer(request.message), "source": "rules"}
