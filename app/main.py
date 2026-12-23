@@ -102,10 +102,12 @@ def system_prompt() -> str:
 
 
 def ai_answer(request: ChatRequest) -> str:
-    messages = [{"role": "system", "content": system_prompt()}]
-    messages += [turn.model_dump() for turn in request.history]
-    messages.append({"role": "user", "content": request.message})
-    # Try the main model twice, then the backup. Stay under the page's 25 s limit.
+    contents = [
+        {"role": "model" if t.role == "assistant" else "user", "parts": [{"text": t.content}]}
+        for t in request.history
+    ]
+    contents.append({"role": "user", "parts": [{"text": request.message}]})
+    body = {"system_instruction": {"parts": [{"text": system_prompt()}]}, "contents": contents}
     deadline = time.monotonic() + 22
     last_error = None
     for model in (MODEL, MODEL, BACKUP_MODEL):
@@ -114,32 +116,24 @@ def ai_answer(request: ChatRequest) -> str:
             break
         try:
             response = httpx.post(
-                BASE_URL.rstrip("/") + "/chat/completions",
-                headers={"Authorization": f"Bearer {API_KEY}"},
-                json={"model": model, "messages": messages},
+                f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                headers={"x-goog-api-key": API_KEY.strip("\"' ")},
+                json=body,
                 timeout=min(10, remaining),
             )
+            if response.is_error:
+                log.warning("Google says %s: %s", response.status_code, response.text[:300])
             response.raise_for_status()
-            return response.json()["choices"][0]["message"]["content"].strip()
-        except (httpx.HTTPError, KeyError, IndexError, ValueError, AttributeError) as error:
+            parts = response.json()["candidates"][0]["content"]["parts"]
+            text = "".join(x.get("text", "") for x in parts if not x.get("thought")).strip()
+            if not text:
+                raise ValueError("empty reply")
+            return text
+        except (httpx.HTTPError, KeyError, IndexError, ValueError) as error:
             last_error = error
             log.warning("Model %s failed: %s", model, error)
             time.sleep(1)
     raise last_error or httpx.TimeoutException("No time left")
-
-
-def normalize(text: str) -> str:
-    """Lowercase and strip accents, so "specialità" matches "specialita"."""
-    decomposed = unicodedata.normalize("NFD", text.lower())
-    return re.sub("[\u0300-\u036f]", "", decomposed)
-
-
-def answer(message: str) -> str:
-    text = normalize(message)
-    for pattern, reply in INTENTS:
-        if re.search(pattern, text):
-            return reply
-    return FALLBACK
 
 
 # Simple limit to protect your AI quota. It is per server instance, so not strict.
