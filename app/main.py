@@ -136,6 +136,20 @@ def ai_answer(request: ChatRequest) -> str:
     raise last_error or httpx.TimeoutException("No time left")
 
 
+def normalize(text: str) -> str:
+    """Lowercase and strip accents."""
+    decomposed = unicodedata.normalize("NFD", text.lower())
+    return re.sub("[\u0300-\u036f]", "", decomposed)
+
+
+def answer(message: str) -> str:
+    text = normalize(message)
+    for pattern, reply in INTENTS:
+        if re.search(pattern, text):
+            return reply
+    return FALLBACK
+
+
 # Simple limit to protect your AI quota. It is per server instance, so not strict.
 LIMIT_PER_MINUTE = 10
 recent: dict[str, list[float]] = {}
